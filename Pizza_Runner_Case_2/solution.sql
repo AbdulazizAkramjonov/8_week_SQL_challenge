@@ -619,9 +619,180 @@ sum (
 ) as revenue_from_pizza
 from customer_orders as c
 inner join runner_orders as r
-r.order_id = c.order_id
+on r.order_id = c.order_id
 inner join pizza_names as p
-p.pizza_id = c.pizza_id
+on p.pizza_id = c.pizza_id
 where (r.cancellation is NULL) or (r.cancellation in ('null', '', 'NaN'))
 group by pizza_names
 order by revenue_from_pizza desc
+
+/*
+Question 2:
+- What if there was an additional $1 charge for any pizza extras?
+Add cheese is $1 extra
+*/
+
+WITH split_extras AS (
+    SELECT
+        UNNEST(STRING_TO_ARRAY(c.extras, ','))::int AS extra_id
+    FROM customer_orders AS c
+    INNER JOIN runner_orders AS r
+        ON r.order_id = c.order_id
+    WHERE (r.cancellation IS NULL OR r.cancellation IN ('null', '', 'NaN'))
+      AND c.extras IS NOT NULL
+      AND c.extras NOT IN ('', 'null', 'NaN')
+),
+extras_revenue AS (
+    SELECT
+        'Extras' AS revenue_type,
+        COUNT(*) AS amount
+    FROM split_extras
+),
+pizza_revenue AS (
+    SELECT
+        p.pizza_name AS revenue_type,
+        SUM(
+            CASE
+                WHEN c.pizza_id = 1 THEN 12
+                ELSE 10
+            END
+        ) AS amount
+    FROM customer_orders AS c
+    INNER JOIN runner_orders AS r
+        ON r.order_id = c.order_id
+    INNER JOIN pizza_names AS p
+        ON p.pizza_id = c.pizza_id
+    WHERE r.cancellation IS NULL
+       OR r.cancellation IN ('null', '', 'NaN')
+    GROUP BY p.pizza_name
+)
+SELECT revenue_type, amount
+FROM pizza_revenue
+
+UNION ALL
+
+SELECT revenue_type, amount
+FROM extras_revenue;
+
+/*
+Question 3:
+- The Pizza Runner team now wants to add an additional ratings system that allows customers to rate their runner, how would you design an additional table for this new dataset - generate a schema for this new table and insert your own data for ratings for each successful customer order between 1 to 5.
+*/
+
+DROP TABLE IF EXISTS ratings;
+
+CREATE TABLE ratings (
+    order_id INTEGER PRIMARY KEY,
+    rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5)
+);
+
+INSERT INTO ratings (order_id, rating)
+VALUES
+    (1, 4),
+    (2, 4),
+    (3, 5),
+    (4, 2),
+    (5, 5),
+    (7, 4),
+    (8, 3),
+    (10, 5);
+
+/*
+Question 4:
+- Using your newly generated table - can you join all of the information together to form a table which has the following information for successful deliveries?
+customer_id
+order_id
+runner_id
+rating
+order_time
+pickup_time
+Time between order and pickup
+Delivery duration
+Average speed
+Total number of pizzas?
+*/
+
+WITH clean_runner_orders AS (
+    SELECT
+        order_id,
+        runner_id,
+        CASE
+            WHEN pickup_time IS NOT NULL
+             AND pickup_time NOT IN ('', 'null', 'NaN')
+            THEN pickup_time::timestamp
+        END AS pickup_time,
+        NULLIF(REGEXP_REPLACE(distance, '[^0-9.]', '', 'g'), '')::numeric AS distance_km,
+        NULLIF(REGEXP_REPLACE(duration, '[^0-9.]', '', 'g'), '')::numeric AS duration_min
+    FROM runner_orders
+    WHERE cancellation IS NULL
+       OR cancellation IN ('', 'null', 'NaN')
+)
+SELECT
+    c.customer_id,
+    c.order_id,
+    r.runner_id,
+    rt.rating,
+    c.order_time,
+    r.pickup_time,
+    ROUND(
+        (EXTRACT(EPOCH FROM (r.pickup_time - c.order_time)) / 60)::numeric,
+        1
+    ) AS time_to_pickup_min,
+    r.duration_min AS delivery_duration_min,
+    ROUND((r.distance_km / (r.duration_min / 60))::numeric, 1) AS avg_speed_kmh,
+    COUNT(c.pizza_id) AS total_pizzas
+FROM customer_orders AS c
+INNER JOIN clean_runner_orders AS r
+    ON c.order_id = r.order_id
+LEFT JOIN ratings AS rt
+    ON c.order_id = rt.order_id
+GROUP BY
+    c.customer_id,
+    c.order_id,
+    r.runner_id,
+    rt.rating,
+    c.order_time,
+    r.pickup_time,
+    r.distance_km,
+    r.duration_min
+ORDER BY c.order_id;
+
+/*
+Question 5:
+If a Meat Lovers pizza was $12 and Vegetarian $10 fixed prices with no cost for extras and each runner is paid $0.30 per kilometre traveled - how much money does Pizza Runner have left over after these deliveries?
+*/
+
+WITH pizza_revenue AS (
+    SELECT
+        SUM(
+            CASE
+                WHEN c.pizza_id = 1 THEN 12
+                ELSE 10
+            END
+        ) AS total_revenue
+    FROM customer_orders AS c
+    INNER JOIN runner_orders AS r
+        ON c.order_id = r.order_id
+    WHERE r.cancellation IS NULL
+       OR r.cancellation IN ('', 'null', 'NaN')
+),
+delivery_costs AS (
+    SELECT
+        SUM(
+            NULLIF(REGEXP_REPLACE(distance, '[^0-9.]', '', 'g'), '')::numeric
+        ) AS total_distance_km,
+        SUM(
+            NULLIF(REGEXP_REPLACE(distance, '[^0-9.]', '', 'g'), '')::numeric * 0.30
+        ) AS total_delivery_cost
+    FROM runner_orders
+    WHERE cancellation IS NULL
+       OR cancellation IN ('', 'null', 'NaN')
+)
+SELECT
+    p.total_revenue,
+    ROUND(d.total_distance_km, 1) AS total_distance_km,
+    ROUND(d.total_delivery_cost, 2) AS total_delivery_cost,
+    ROUND(p.total_revenue - d.total_delivery_cost, 2) AS profit_left_over
+FROM pizza_revenue AS p
+CROSS JOIN delivery_costs AS d;
+
